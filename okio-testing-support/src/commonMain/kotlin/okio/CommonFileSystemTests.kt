@@ -15,6 +15,9 @@
  */
 package okio
 
+import assertk.assertThat
+import assertk.assertions.hasMessage
+import assertk.assertions.isEqualTo
 import de.infix.testBalloon.framework.core.Test.ExecutionScope
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.TestFixture
@@ -35,6 +38,7 @@ import kotlin.time.Instant
 import okio.ByteString.Companion.encodeUtf8
 import okio.ByteString.Companion.toByteString
 import okio.Path.Companion.toPath
+import okio.fakefilesystem.FakeFileSystem
 
 /** This test assumes that okio-files/ is the current working directory when executed. */
 fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
@@ -62,7 +66,7 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
       assertFalse(fileSystem.exists(file))
     }
     test("canonicalizeDotReturnsCurrentWorkingDirectory") {
-      if (fileSystem.isFakeFileSystem || fileSystem is ForwardingFileSystem) return@test
+      if (fileSystem is FakeFileSystem || fileSystem is ForwardingFileSystem) return@test
       val cwd = fileSystem.canonicalize(".".toPath())
       val cwdString = cwd.toString()
       val slash = Path.DIRECTORY_SEPARATOR
@@ -248,7 +252,7 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
 
     test("listOnRelativePathReturnsRelativePaths") {
       // Make sure there's always at least one file so our assertion is useful.
-      if (fileSystem.isFakeFileSystem) {
+      if (fileSystem is FakeFileSystem) {
         val workingDirectory = "/directory".toPath()
         fileSystem.createDirectory(workingDirectory)
         fileSystem.workingDirectory = workingDirectory
@@ -276,8 +280,8 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
 
       // Make sure there's always at least one file so our assertion is useful. We copy the first 2
       // entries of the real working directory of the JVM to validate the results on all environment.
-      val isFakeFileSystem = fileSystem.isFakeFileSystem ||
-        fileSystem is ForwardingFileSystem && fileSystem.delegate.isFakeFileSystem
+      val isFakeFileSystem = fileSystem is FakeFileSystem ||
+        fileSystem is ForwardingFileSystem && fileSystem.delegate is FakeFileSystem
       if (isFakeFileSystem) {
         val workingDirectory = "/directory".toPath()
         fileSystem.createDirectory(workingDirectory)
@@ -330,8 +334,8 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
 
       // Make sure there's always at least one file so our assertion is useful. We copy the first 2
       // entries of the real working directory of the JVM to validate the results on all environment.
-      val isFakeFileSystem = fileSystem.isFakeFileSystem ||
-        fileSystem is ForwardingFileSystem && fileSystem.delegate.isFakeFileSystem
+      val isFakeFileSystem = fileSystem is FakeFileSystem ||
+        fileSystem is ForwardingFileSystem && fileSystem.delegate is FakeFileSystem
       if (isFakeFileSystem) {
         val workingDirectory = "/directory".toPath()
         fileSystem.createDirectory(workingDirectory)
@@ -414,7 +418,7 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
 
     test("listOrNullOnRelativePathReturnsRelativePaths") {
       // Make sure there's always at least one file so our assertion is useful.
-      if (fileSystem.isFakeFileSystem) {
+      if (fileSystem is FakeFileSystem) {
         val workingDirectory = "/directory".toPath()
         fileSystem.createDirectory(workingDirectory)
         fileSystem.workingDirectory = workingDirectory
@@ -588,6 +592,30 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
 
       val sequence = fileSystem.listRecursively(base, followSymlinks = true)
       assertEquals(listOf(baseA, baseAA, baseB, baseBA), sequence.toList())
+    }
+
+    // Confirm we detect symlink cycles if the cycle includes the enclosing directory of the call
+    // to listRecursively().
+    test("listRecursivelyFollowsSymlinksWithSymlinkToEnclosingDirectory") {
+      if (!supportsSymlink()) return@test
+
+      val baseA = base / "a"
+      val baseAB = base / "a" / "b"
+      val baseAC = base / "a" / "c"
+      fileSystem.createDirectories(baseA)
+      baseAB.writeUtf8("ab")
+      fileSystem.createSymlink(baseAC, base)
+
+      val iterator = fileSystem.listRecursively(baseA, followSymlinks = true).iterator()
+      assertThat(iterator.next()).isEqualTo(base / "a" / "b")
+      assertThat(iterator.next()).isEqualTo(base / "a" / "c")
+      assertThat(iterator.next()).isEqualTo(base / "a" / "c" / "a")
+      assertThat(iterator.next()).isEqualTo(base / "a" / "c" / "a" / "b")
+      assertThat(iterator.next()).isEqualTo(base / "a" / "c" / "a" / "c")
+      val e = assertFailsWith<IOException> {
+        iterator.next()
+      }
+      assertThat(e).hasMessage("symlink cycle at ${base / "a" / "c" / "a" / "c"}")
     }
 
     test("listRecursivelyDoesNotFollowSymlinks") {
@@ -869,7 +897,7 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
     }
 
     test("appendingSinkDoesNotImpactExistingFile") {
-      if (fileSystem.isFakeFileSystem && !fileSystem.allowReadsWhileWriting) return@test
+      if (fileSystem is FakeFileSystem && !fileSystem.allowReadsWhileWriting) return@test
 
       val path = base / "appending-sink-does-not-impact-existing-file"
       path.writeUtf8("hello, world!\n")
@@ -909,7 +937,7 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
     }
 
     test("fileSinkFlush") {
-      if (fileSystem.isFakeFileSystem && !fileSystem.allowReadsWhileWriting) return@test
+      if (fileSystem is FakeFileSystem && !fileSystem.allowReadsWhileWriting) return@test
 
       val path = base / "file-sink"
       val sink = fileSystem.sink(path)
@@ -1381,6 +1409,19 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
       assertFalse(fileSystem.exists(base))
     }
 
+    test("deleteRecursivelyWithMultipleLinksToASingleTarget") {
+      if (!supportsSymlink()) return@test
+
+      val linkA = base / "linkA"
+      val linkB = base / "linkB"
+      val target = base / "target"
+      fileSystem.createSymlink(linkA, target)
+      fileSystem.createSymlink(linkB, target)
+
+      fileSystem.deleteRecursively(base)
+      assertFalse(fileSystem.exists(base))
+    }
+
     test("listRecursivelyDoesNotFollowSymlinksWhenFalse") {
       if (!supportsSymlink()) return@test
 
@@ -1415,7 +1456,7 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
 
     /** https://github.com/lysine-dev/okio/issues/1755 */
     test("fileMetadataTimestampsAreDistinct") {
-      if (fileSystem.isFakeFileSystem) return@test
+      if (fileSystem is FakeFileSystem) return@test
       if (fileSystem is ForwardingFileSystem) return@test
       if (isJimFileSystem()) return@test
 
@@ -1655,6 +1696,20 @@ fun <T : FileSystemFixture> TestSuiteScope.fileSystemTests(
         handle.source().buffer().use { source ->
           assertEquals("abcdefghij", source.readUtf8())
         }
+      }
+    }
+
+    test("fileHandleResizeToZero") {
+      val path = base / "file-handle-resize-to-zero"
+      fileSystem.openReadWrite(path).use { handle ->
+
+        handle.sink().buffer().use { sink ->
+          sink.writeUtf8("abcde")
+        }
+
+        handle.resize(0L)
+
+        assertEquals(0L, handle.size())
       }
     }
 
@@ -2608,7 +2663,7 @@ open class FileSystemFixture(
   internal val isWrappingJimFileSystem = variant == FileSystemVariant.JimfsWrapping
 
   fun supportsSymlink(): Boolean {
-    if (fileSystem.isFakeFileSystem) return fileSystem.allowSymlinks
+    if (fileSystem is FakeFileSystem) return fileSystem.allowSymlinks
     if (windowsLimitations) return false
     return when (fileSystem::class.simpleName) {
       "JvmSystemFileSystem",
